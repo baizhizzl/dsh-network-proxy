@@ -1,0 +1,102 @@
+name: Publish DSH Network Proxy v1.0.5
+
+on:
+  push:
+    branches: [release/publish-v1.0.5]
+    paths: ['.github/workflows/publish-v1.0.5.yml']
+
+permissions: {}
+
+env:
+  RELEASE_COMMIT: 'd347e24587b497fc8949fe85da303d57b429bf46'
+  RELEASE_TAG: 'v1.0.5'
+  PACKAGE_NAME: 'local-dsh-network-proxy-1.0.5.tgz'
+  PACKAGE_SHA: '0a938e54344c7ca24902fbbe5cdec4c3a7361a1476fd0bbcec0378f242821cc9'
+
+jobs:
+  verified-package:
+    if: github.repository == 'baizhizzl/dsh-network-proxy' && github.ref == 'refs/heads/release/publish-v1.0.5'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Wait for main CI on the exact release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/unit.yml/runs?head_sha=$RELEASE_COMMIT&event=push&branch=main" --jq 'if .total_count > 0 then .workflow_runs[0] | [.status, .conclusion] | join(":") else "pending" end')
+            echo "$state"
+            case "$state" in
+              completed:success) exit 0 ;;
+              completed:*) exit 1 ;;
+            esac
+            sleep 8
+          done
+          exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.RELEASE_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.24.0
+      - name: Rebuild the exact verified package
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          mkdir -p "$RUNNER_TEMP/dsh-release-assets"
+          npx --yes --package=npm@11.21.3 -- npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP/dsh-release-assets"
+          cd "$RUNNER_TEMP/dsh-release-assets"
+          printf '%s  %s\n' "$PACKAGE_SHA" "$PACKAGE_NAME" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-dsh-v1.0.5
+          path: ${{ runner.temp }}/dsh-release-assets/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    if: github.repository == 'baizhizzl/dsh-network-proxy' && github.ref == 'refs/heads/release/publish-v1.0.5'
+    needs: verified-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-dsh-v1.0.5
+          path: assets
+      - name: Publish v1.0.5 as Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          test "$main" = "$RELEASE_COMMIT"
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')
+          test -z "$existing"
+          (cd assets && printf '%s  %s\n' "$PACKAGE_SHA" "$PACKAGE_NAME" | sha256sum -c -)
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          ### 改动
+          - 适配 DeepSeek Harness 默认渠道 **0.2.2-rc.5** 和预览渠道 **0.3.0-alpha.1**。
+          - 修复直连、自定义切换后普通子进程沿用旧代理的问题；修正 PAC 回退、默认端口和 IPv6 旁路。
+          - 设置页不再回填已保存的代理凭据；切换策略时保留已开始的流式响应，停用后还原启动配置。
+
+          ### 安装
+          下载下方的 `local-dsh-network-proxy-1.0.5.tgz`，从文件所在目录运行：
+          ```sh
+          dsh plugin --profile web add ./local-dsh-network-proxy-1.0.5.tgz
+          dsh web
+          ```
+
+          已在两版 DSH 的 Web 设置界面实测。Windows/macOS Desktop 实机尚未验证。旁路试用请使用独立的 `DSH_HOME`；同一 home 中的多个 profile 共用代理设置。
+          NOTES
+          gh release create "$RELEASE_TAG" "assets/$PACKAGE_NAME" assets/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$RELEASE_COMMIT" --title "v1.0.5" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" --latest
