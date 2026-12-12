@@ -8,6 +8,7 @@
  * Run:  node --test test/unit.test.mjs
  */
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -21,6 +22,12 @@ test('custom proxy keeps an explicitly written default port', () => {
   assert.equal(t.normalizeCustomProxy('http://127.0.0.1:80'), 'http://127.0.0.1:80')
   assert.equal(t.normalizeCustomProxy('https://proxy.local:443'), 'https://proxy.local:443')
   assert.equal(t.normalizeCustomProxy('http://127.0.0.1:8080'), 'http://127.0.0.1:8080')
+})
+
+test('custom proxy rejects reserved and out-of-range ports', () => {
+  assert.equal(t.normalizeCustomProxy('http://127.0.0.1:0'), null)
+  assert.equal(t.normalizeCustomProxy('https://proxy.test:65536'), null)
+  assert.equal(t.normalizeCustomProxy('http://proxy.test:65535'), 'http://proxy.test:65535')
 })
 
 test('custom proxy still requires a port', () => {
@@ -95,6 +102,8 @@ test('toProxyUrl normalizes without inventing credentials', () => {
 test('sanitizeProxy removes credentials for the status line', () => {
   assert.equal(t.sanitizeProxy('http://user:pass@127.0.0.1:7890'), 'http://127.0.0.1:7890')
   assert.equal(t.sanitizeProxy(null), null)
+  assert.equal(t.sanitizeProxy('https://pac.example.test/config.pac?account=example'), 'https://pac.example.test')
+  assert.equal(t.sanitizeProxy('not a valid URL'), null)
 })
 
 // ------------------------------------------------------------ bypass matching
@@ -114,6 +123,13 @@ test('bypassesProxy matches IPv4 and IPv6 CIDR blocks', () => {
   assert.equal(t.bypassesProxy('10.0.0.0/8', new URL('http://11.1.2.3/')), false)
   assert.equal(t.bypassesProxy('fc00::/7', new URL('http://[fd12:3456::1]/')), true)
   assert.equal(t.bypassesProxy('fd00::/8', new URL('http://[2001:db8::1]/')), false)
+})
+
+test('<local> excludes IPv6 literals without affecting explicit bypass entries', () => {
+  const url = new URL('https://[2001:db8::42]/')
+  assert.equal(t.bypassesProxy('<local>', url), false)
+  assert.equal(t.bypassesProxy('<local>;2001:db8::/32', url), true)
+  assert.equal(t.bypassesProxy('<local>', new URL('https://intranet/')), true)
 })
 
 test('bypassesProxy honours a port on an entry', () => {
@@ -251,6 +267,75 @@ test('an OS proxy naming only SOCKS still falls back to the launch policy', () =
 
 // ------------------------------------------------------------------- PAC eval
 
+test('PAC keeps explicitly written default ports and rejects incomplete authorities', () => {
+  const pac = t.createPacEvaluator(`
+    function FindProxyForURL(url, host) {
+      if (host === 'secure.test') return 'HTTPS [2001:db8::8]:443'
+      if (host === 'plain.test') return 'PROXY proxy.test:80'
+      if (host === 'zero.test') return 'PROXY proxy.test:0'
+      if (host === 'blank.test') return ''
+      return 'PROXY proxy.test'
+    }
+  `, 'http://pac.test/rules')
+  assert.equal(pac(new URL('https://secure.test/')).proxy, 'https://[2001:db8::8]:443')
+  assert.equal(pac(new URL('http://plain.test/')).proxy, 'http://proxy.test:80')
+  for (const name of ['missing', 'zero', 'blank']) {
+    assert.equal(pac(new URL('http://' + name + '.test/')).failed, true)
+  }
+})
+
+test('PAC samples never become fallbacks; real fallback changes invalidate the policy', () => {
+  const sample = 'http://sample.test:80'
+  const detection = { enabled: true, http: null, https: null, bypass: '', codes: [], pacUrl: 'https://pac.test' }
+  const evaluator = (url) => url.hostname === 'api.deepseek.com'
+    ? { proxy: sample, socks: false, failed: false }
+    : { proxy: null, socks: false, failed: true }
+  t.attachPac(detection, { evaluator, key: 'k' })
+  const policy = t.buildPolicy({ mode: 'system' }, detection)
+  const other = new URL('https://other.test')
+  assert.equal(policy.pacSample, sample)
+  assert.equal(t.proxyForUrl(new URL('https://api.deepseek.com/'), policy), sample)
+  assert.equal(t.proxyForUrl(other, policy), null)
+  const fallback = 'https://fallback.test:443'
+  const manual = { ...detection, https: fallback }
+  t.attachPac(manual, { evaluator, key: 'k' })
+  const updated = t.buildPolicy({ mode: 'system' }, manual)
+  assert.equal(t.proxyForUrl(other, updated), fallback)
+  assert.notEqual(t.policyFingerprint(policy), t.policyFingerprint(updated))
+  assert.equal(t.policyFingerprint(policy), t.policyFingerprint({ ...policy, pacSample: null }))
+  t.attachPac(manual, { evaluator: () => ({ proxy: null, failed: false, socks: false }), key: 'direct' })
+  assert.equal(manual.pacSample, null)
+  assert.equal(manual.https, fallback)
+  t.attachPac(manual, { evaluator: () => ({ proxy: null, failed: true, socks: false }), key: 'unavailable' })
+  assert.equal(manual.pacSample, fallback)
+  assert.deepEqual(manual.codes, ['pac-failed'])
+})
+
+test('PAC download follows relative redirects and honors the same deadline through the body',
+  { timeout: 5000 }, async (ctx) => {
+    const controller = new AbortController()
+    const server = createServer((req, res) => {
+      if (req.url === '/ok') return res.end('DIRECT')
+      if (req.url === '/slow') {
+        res.write('partial')
+        setImmediate(() => controller.abort())
+        return
+      }
+      const location = req.url === '/start' ? './ok' : req.url === '/wait' ? './slow' : './cycle'
+      res.writeHead(302, { location }).end()
+    })
+    ctx.after(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+    const base = 'http://127.0.0.1:' + server.address().port
+    assert.equal(await t.downloadText(base + '/start'), 'DIRECT')
+    await assert.rejects(t.downloadText(base + '/cycle'), /too many redirects/)
+    await assert.rejects(t.downloadText(base + '/wait', controller.signal))
+    assert.equal(controller.signal.aborted, true)
+  })
+
 test('PAC evaluator reads DIRECT, PROXY, HTTPS and SOCKS tokens', () => {
   const pac = t.createPacEvaluator(`
     function FindProxyForURL(url, host) {
@@ -279,4 +364,13 @@ test('PAC evaluator contains failures and hostile scripts', () => {
 test('PAC evaluator rejects an oversized script', () => {
   const oversized = 'function FindProxyForURL() { return "DIRECT" }\n//' + 'x'.repeat(1024 * 1024)
   assert.throws(() => t.createPacEvaluator(oversized, 'http://127.0.0.1/big.pac'), /too large/)
+})
+
+test('saved custom proxy projection keeps the port without returning credentials', () => {
+  const saved = { mode: 'custom', custom: 'http://test-user:test-password@[::1]:80' }
+  const projection = t.publicSettings(saved)
+  assert.deepEqual(projection, { mode: 'custom', custom: 'http://[::1]:80', hasCredentials: true })
+  assert.equal(t.requestedCustom({ retainCustom: projection.custom }, saved), saved.custom)
+  assert.equal(t.requestedCustom({ retainCustom: 'http://different.test:80' }, saved), null)
+  assert.equal(t.requestedCustom({ custom: 'http://different.test:80' }, saved), 'http://different.test:80')
 })

@@ -29,8 +29,13 @@ const here = dirname(fileURLToPath(import.meta.url))
 process.argv[1] = HOST_ENTRY
 const home = mkdtempSync(join(tmpdir(), 'np-test-'))
 process.env.DSH_HOME = home
-// A launch-time proxy value must survive the plugin's env publication/restore.
-process.env.HTTPS_PROXY = 'http://baseline.invalid:1'
+// A catch-all alone must qualify for launch inheritance. Windows folds case.
+for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']) delete process.env[name]
+process.env.ALL_PROXY = 'http://baseline.invalid:1'
+process.env.all_proxy = 'http://baseline.invalid:1'
+const inheritedCatchAll = () => process.env.ALL_PROXY === 'http://baseline.invalid:1'
+  && process.env.all_proxy === 'http://baseline.invalid:1' && process.env.HTTPS_PROXY === undefined
+const clearedCatchAll = () => process.env.ALL_PROXY === undefined && process.env.all_proxy === undefined
 
 const results = []
 function check(name, passed, detail) {
@@ -40,8 +45,7 @@ function check(name, passed, detail) {
 
 const plugin = await import(pathToFileURL(join(here, '..', 'index.js')).href)
 
-const requireFromHost = (await import('node:module')).createRequire(HOST_ENTRY)
-const undici = await import(pathToFileURL(requireFromHost.resolve('undici')).href)
+const undici = await plugin.__test.loadUndici()
 const launchDispatcher = undici.getGlobalDispatcher()
 
 let route
@@ -72,16 +76,25 @@ async function call(body) {
   return { status: response.status, body: JSON.parse(text) }
 }
 
-// A recording forward proxy: absolute-form requests for http targets, CONNECT for https targets.
+// Undici versions differ: HTTP can use absolute-form or a CONNECT tunnel.
+// Only the fixture's HTTP origin receives a local reply. Nothing is forwarded.
 const seen = []
 const connects = []
-const proxy = createServer((request, response) => {
+function recordHttp(request, response) {
   seen.push(`${request.method} ${request.url}`)
-  response.writeHead(200, { 'content-type': 'text/plain' })
+  response.writeHead(200, { 'content-type': 'text/plain', connection: 'close' })
   response.end('proxied-ok')
-})
-proxy.on('connect', (request, socket) => {
+}
+const proxy = createServer(recordHttp)
+const tunneled = createServer(recordHttp)
+proxy.on('connect', (request, socket, head) => {
   connects.push(request.url)
+  if (request.url === 'probe.invalid:80') {
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+    if (head.length > 0) socket.unshift(head)
+    tunneled.emit('connection', socket)
+    return
+  }
   socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
 })
 await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve))
@@ -100,11 +113,13 @@ try {
   const initial = await call({ action: 'get' })
   check('get returns ok', initial.body.ok === true)
   check('default mode follows the system', initial.body.settings.mode === 'system', initial.body.settings.mode)
+  if (initial.body.detection?.supported === false) {
+    check('ALL_PROXY alone selects launch inheritance', initial.body.status.source === 'launch' && inheritedCatchAll())
+  }
   check('get reports a detection payload', initial.body.detection !== null && typeof initial.body.detection.enabled === 'boolean')
 
   const detected = await call({ action: 'detect' })
   check('detect returns ok', detected.body.ok === true)
-  console.log('    detection:', JSON.stringify(detected.body.detection))
 
   const helpers = plugin.__test
   check('bypass matches 127.*', helpers.bypassesProxy('localhost;127.*;<local>', new URL('http://127.0.0.2/x')) === true)
@@ -182,8 +197,8 @@ try {
   check('PAC-only system policy is proxied', pacOnlyPolicy.kind === 'proxy' && typeof pacOnlyPolicy.pac === 'function')
   check('identical policies share a fingerprint', helpers.policyFingerprint(pacOnlyPolicy) === helpers.policyFingerprint({ ...pacOnlyPolicy }))
   check('different proxies get different fingerprints', helpers.policyFingerprint({ kind: 'proxy', http: 'http://a:1', https: 'http://a:1', noProxy: '' }) !== helpers.policyFingerprint({ kind: 'proxy', http: 'http://b:1', https: 'http://b:1', noProxy: '' }))
-  const pacSampleA = helpers.policyFingerprint({ kind: 'proxy', http: 'http://a:1', https: 'http://a:1', noProxy: 'x', pac: () => ({}), pacUrl: 'http://p/pac', pacKey: 'k' })
-  const pacSampleB = helpers.policyFingerprint({ kind: 'proxy', http: 'http://b:2', https: 'http://b:2', noProxy: 'x', pac: () => ({}), pacUrl: 'http://p/pac', pacKey: 'k' })
+  const pacSampleA = helpers.policyFingerprint({ ...pacOnlyPolicy, pacSample: 'http://a:1' })
+  const pacSampleB = helpers.policyFingerprint({ ...pacOnlyPolicy, pacSample: 'http://b:2' })
   check('PAC fingerprints ignore sampled addresses', pacSampleA === pacSampleB)
   check('system mode without a proxy resolves direct', helpers.buildPolicy({ mode: 'system', custom: '' }, { enabled: false, http: null, https: null, bypass: '' }).kind === 'direct')
 
@@ -200,26 +215,36 @@ try {
   check('status reports the custom proxy', applied.body.status.http === proxyUrl, applied.body.status.http)
   check('dispatcher was swapped', undici.getGlobalDispatcher() !== launchDispatcher)
   check('proxy env is published to children', process.env.HTTPS_PROXY === proxyUrl && process.env.NODE_USE_ENV_PROXY === '1', process.env.HTTPS_PROXY)
+  check('static policy clears obsolete catch-all proxies', clearedCatchAll())
 
   const keptDispatcher = undici.getGlobalDispatcher()
   const reapplied = await call({ action: 'set', mode: 'custom', custom: proxyUrl })
   check('re-applying the same policy keeps the dispatcher', reapplied.body.ok === true && undici.getGlobalDispatcher() === keptDispatcher)
+  await helpers.installPolicy(pacOnlyPolicy)
+  check('PAC leaves command tools on the launch environment', inheritedCatchAll())
 
   // System mode with no usable OS proxy hands the process back to the launcher
   // instead of forcing every request direct.
   await helpers.installPolicy({ kind: 'inherit', noProxy: '' })
   check('inherit restores the launch dispatcher', undici.getGlobalDispatcher() === launchDispatcher)
-  check('inherit restores the launch proxy env', process.env.HTTPS_PROXY === 'http://baseline.invalid:1', String(process.env.HTTPS_PROXY))
+  check('inherit restores the launch proxy env', inheritedCatchAll())
   const afterInherit = await call({ action: 'set', mode: 'custom', custom: proxyUrl })
   check('a policy after inherit swaps the dispatcher again', afterInherit.body.ok === true && undici.getGlobalDispatcher() !== launchDispatcher)
 
   const credentialUrl = `http://user:pass@127.0.0.1:${proxyPort}`
   const credentialApplied = await call({ action: 'set', mode: 'custom', custom: credentialUrl })
-  check('status hides proxy credentials', credentialApplied.body.status.http === proxyUrl && credentialApplied.body.settings.custom === credentialUrl, credentialApplied.body.status.http)
+  check('the settings response hides proxy credentials',
+    credentialApplied.body.status.http === proxyUrl &&
+    credentialApplied.body.settings.custom === proxyUrl &&
+    credentialApplied.body.settings.hasCredentials === true)
+  const retained = await call({ action: 'set', mode: 'custom', retainCustom: proxyUrl })
+  check('saving the same address retains its credentials', retained.status === 200 && retained.body.settings.hasCredentials === true)
   await call({ action: 'set', mode: 'custom', custom: proxyUrl })
 
   const viaProxy = await fetch('http://probe.invalid/through')
-  check('http fetch goes through the proxy', (await viaProxy.text()) === 'proxied-ok' && seen.includes('GET http://probe.invalid/through'), seen.join(' | '))
+  const routed = seen.includes('GET http://probe.invalid/through')
+    || (connects.includes('probe.invalid:80') && seen.includes('GET /through'))
+  check('http fetch goes through the proxy', (await viaProxy.text()) === 'proxied-ok' && routed, seen.join(' | '))
 
   const directLocal = await fetch(localUrl)
   check('loopback stays direct', (await directLocal.text()) === 'local-ok' && !seen.some((entry) => entry.includes('127.0.0.1')))
@@ -233,6 +258,7 @@ try {
   const direct = await call({ action: 'set', mode: 'direct' })
   check('direct mode applies', direct.body.ok === true && direct.body.status.active === false, direct.body.status?.source)
   check('proxy env is cleared in direct mode', process.env.HTTPS_PROXY === undefined && process.env.NODE_USE_ENV_PROXY === undefined, String(process.env.HTTPS_PROXY))
+  check('direct mode clears all catch-all proxy names', clearedCatchAll())
   const directAgain = await fetch(localUrl)
   check('direct mode still reaches loopback', (await directAgain.text()) === 'local-ok')
 
@@ -241,7 +267,7 @@ try {
 
   await disposeEffect()
   check('unload restores the original dispatcher', undici.getGlobalDispatcher() === launchDispatcher)
-  check('unload restores the launch proxy env', process.env.HTTPS_PROXY === 'http://baseline.invalid:1', String(process.env.HTTPS_PROXY))
+  check('unload restores the launch proxy env', inheritedCatchAll())
   check('route is unregistered on unload', route === null)
 } catch (error) {
   console.error('TEST ERROR', error)

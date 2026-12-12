@@ -56,6 +56,8 @@ test('isProxyUrl accepts default ports and rejects a missing port', () => {
   assert.equal(t.isProxyUrl('http://user:pass@127.0.0.1:7890'), true)
   assert.equal(t.isProxyUrl('http://[::1]:8080'), true)
   assert.equal(t.isProxyUrl('http://127.0.0.1'), false)
+  assert.equal(t.isProxyUrl('http://127.0.0.1:0'), false)
+  assert.equal(t.isProxyUrl('http://127.0.0.1:65536'), false)
   assert.equal(t.isProxyUrl('socks5://127.0.0.1:1080'), false)
   assert.equal(t.isProxyUrl('http://a%zz:p@127.0.0.1:7890'), false)
   assert.equal(t.isProxyUrl(''), false)
@@ -67,9 +69,9 @@ test('explicitPort reads only the authority', () => {
 })
 
 test('normalizeSettings falls back to the follow-the-system default', () => {
-  assert.deepEqual(t.normalizeSettings(null), { mode: 'system', custom: '' })
-  assert.deepEqual(t.normalizeSettings({ mode: 'nonsense', custom: 'http://p:1' }), { mode: 'system', custom: 'http://p:1' })
-  assert.deepEqual(t.normalizeSettings({ mode: 'custom', custom: 42 }), { mode: 'custom', custom: '' })
+  assert.deepEqual(t.normalizeSettings(null), { mode: 'system', custom: '', hasCredentials: false })
+  assert.deepEqual(t.normalizeSettings({ mode: 'nonsense', custom: 'http://p:1' }), { mode: 'system', custom: 'http://p:1', hasCredentials: false })
+  assert.deepEqual(t.normalizeSettings({ mode: 'custom', custom: 42 }), { mode: 'custom', custom: '', hasCredentials: false })
 })
 
 test('summarizeStatus projects the applied status', () => {
@@ -126,4 +128,50 @@ test('failureText prefers the localized code and falls back to the message', () 
 test('unknown diagnostic codes localize as unknown', () => {
   assert.equal(t.codeText('nope', translate), '[code.unknown]')
   assert.equal(t.codeText('bypass-all', translate), '[code.bypassAll]')
+})
+
+test('normalizeSettings records whether proxy credentials are saved', () => {
+  assert.deepEqual(t.normalizeSettings({ mode: 'custom', custom: 'http://proxy.test:80', hasCredentials: true }), {
+    mode: 'custom', custom: 'http://proxy.test:80', hasCredentials: true,
+  })
+})
+
+test('DSH owns stylesheet delivery and the General Settings slot lifetime', () => {
+  assert.equal(definition.id, '@local/dsh-network-proxy')
+  assert.match(definition.meta().stylesheets['network-proxy.css'].text({}), /\.dnp-group\{/u)
+  const events = []
+  let registered
+  const cleanups = []
+  plugin.apply({
+    locale: {
+      register(namespace, dictionaries) {
+        events.push(namespace)
+        assert.equal(dictionaries.en['general.title'], t.dictionaries.en['general.title'])
+        return () => events.push('locale disposed')
+      },
+      bind: () => translate,
+    },
+    effect: body => cleanups.push(body()),
+    slots: {
+      inject(key, body) {
+        assert.equal(key, 'settings.general.item')
+        cleanups.push(body())
+      },
+      register(config, component) {
+        registered = { config, component }
+        return () => events.push('slot disposed')
+      },
+    },
+  })
+  assert.equal(registered.config.name, 'settings.general.item')
+  assert.equal(registered.config.locale, 'network-proxy')
+  assert.equal(typeof registered.component, 'function')
+  cleanups.reverse().forEach(dispose => dispose())
+  assert.deepEqual(events, ['network-proxy', 'slot disposed', 'locale disposed'])
+})
+
+test('PAC status does not show a fallback endpoint as the active route', () => {
+  const summary = t.summarizeStatus({ active: true, pac: true, sample: null, http: 'http://fallback.test:8080' })
+  assert.equal(summary.url, null)
+  assert.equal(summary.pac, true)
 })

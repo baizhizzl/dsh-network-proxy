@@ -1,6 +1,4 @@
-# Pure-host and client unit tests. The Electron-as-Node harness test is not
-# runnable here: it needs a DeepSeek Harness install, so it stays local.
-name: unit
+name: test
 
 on:
   push:
@@ -15,11 +13,37 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          node-version: 24
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.24.0
       - run: npm test
+
+  dsh:
+    name: DSH ${{ matrix.dsh }}
+    strategy:
+      fail-fast: false
+      matrix:
+        dsh: [0.2.2-rc.5, 0.3.0-alpha.1]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.24.0
+      - name: Install the official DSH version
+        env:
+          DSH_VERSION: ${{ matrix.dsh }}
+        run: npm install --prefix "$RUNNER_TEMP/dsh" --no-audit --no-fund "@deepseek-ai/dsh@$DSH_VERSION"
+      - name: Test the Host and upstream proxy API
+        run: |
+          export DSH_HOST_ENTRY="$RUNNER_TEMP/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js"
+          node test/host.test.mjs
+          node --test test/dsh.test.mjs

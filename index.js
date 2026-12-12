@@ -15,14 +15,14 @@
  * @module @local/dsh-network-proxy
  */
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { get as httpGet } from 'node:http'
 import { get as httpsGet } from 'node:https'
 import { createRequire } from 'node:module'
 import { connect } from 'node:net'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 
@@ -38,19 +38,18 @@ const MODES = new Set(['direct', 'system', 'custom'])
 /** Loopback always bypasses the proxy: Harness's own UI and transports are local. */
 const LOOPBACK_NO_PROXY = ['localhost', '127.0.0.1', '::1', '[::1]']
 
-/** Names a child process reads for its own routing; restored when the plugin unloads. */
-const PROXY_ENV_NAMES = [
-  'http_proxy', 'HTTP_PROXY',
-  'https_proxy', 'HTTPS_PROXY',
-  'no_proxy', 'NO_PROXY',
-  'NODE_USE_ENV_PROXY',
-]
-
 /** Variables the launcher resolves for the built-in proxy plugin, in any casing. */
 const LAUNCH_PROXY_NAMES = [
   'http_proxy', 'HTTP_PROXY',
   'https_proxy', 'HTTPS_PROXY',
   'all_proxy', 'ALL_PROXY',
+]
+
+/** Snapshot every launch proxy, including the catch-all used by command tools. */
+const PROXY_ENV_NAMES = [
+  ...LAUNCH_PROXY_NAMES,
+  'no_proxy', 'NO_PROXY',
+  'NODE_USE_ENV_PROXY',
 ]
 
 /** Windows WinINET settings key that "use a proxy server" writes to. */
@@ -63,12 +62,15 @@ const LOOPBACK_IPV4 = new RegExp(`^127\\.${OCTET}\\.${OCTET}\\.${OCTET}$`)
 
 // ------------------------------------------------------------------ settings
 
-/** Absolute path of the persisted preference document. */
+/** The profile launcher supplies both the actual installation anchor and DSH home. */
+let profile = null
+
+/** Follow DSH's home resolution in non-profile hosts as well. */
 function settingsFile() {
-  const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.length > 0
-    ? process.env.DSH_HOME
-    : join(homedir(), '.dsh')
-  return join(home, 'network-proxy.json')
+  let home = profile?.home ?? process.env.DSH_HOME
+  if (typeof home !== 'string' || !home.trim()) home = join(homedir(), '.dsh')
+  if (home === '~' || /^~[\\/]/.test(home)) home = join(homedir(), home.slice(2))
+  return resolve(home, 'network-proxy.json')
 }
 
 /**
@@ -94,9 +96,13 @@ function writeSettings(settings) {
   const file = settingsFile()
   mkdirSync(dirname(file), { recursive: true })
   const body = JSON.stringify({ mode: settings.mode, custom: settings.custom, savedAt: Date.now() }, null, 2)
-  const temporary = file + '.tmp'
-  writeFileSync(temporary, body, { encoding: 'utf8', mode: 0o600 })
-  renameSync(temporary, file)
+  const temporary = `${file}.${randomUUID()}.tmp`
+  writeFileSync(temporary, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+  try {
+    renameSync(temporary, file)
+  } finally {
+    rmSync(temporary, { force: true })
+  }
 }
 
 // ---------------------------------------------------------------- diagnostics
@@ -113,11 +119,10 @@ function codedError(code, message) {
   return error
 }
 
-/** Log an unexpected failure without ever throwing out of the Host path. */
-function log(message, error) {
+/** Log a fixed diagnostic without including endpoints, credentials or local paths. */
+function log(message) {
   try {
-    const detail = error instanceof Error ? `${error.message}` : String(error ?? '')
-    console.error(`[network-proxy] ${message}${detail === '' ? '' : `: ${detail}`}`)
+    console.error(`[network-proxy] ${message}`)
   } catch { /* a broken console must not break transport policy */ }
 }
 
@@ -279,7 +284,8 @@ function bypassesProxy(noProxy, url) {
     if (entry === '') continue
     if (entry === '*') return true
     if (entry === '<local>') {
-      if (!host.includes('.')) return true
+      // A colon identifies an IPv6 literal, not a single-label DNS name.
+      if (!host.includes('.') && !host.includes(':')) return true
       continue
     }
     const { host: entryHost, port: entryPort } = splitHostPort(entry)
@@ -544,9 +550,8 @@ function normalizeCustomProxy(value) {
     const url = new URL(text)
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
     if (url.hostname === '') return null
-    // `url.port` is empty for the scheme's default port, so recover the digits
-    // from the text: `http://host:80` is a valid preference, `http://host` is not.
-    const port = url.port !== '' ? url.port : explicitPort(text)
+    // Validate the written port (1–65535), even when URL canonicalizes it away.
+    const port = explicitPort(text)
     if (port === null) return null
     if (!hasValidCredentials(url)) return null
     // `url.username`/`url.password` are already percent-encoded; re-encoding
@@ -569,8 +574,9 @@ function sanitizeProxy(value) {
     const url = new URL(value)
     url.username = ''
     url.password = ''
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
     return `${url.protocol}//${url.host}`
-  } catch { return value }
+  } catch { return null }
 }
 
 /**
@@ -591,21 +597,6 @@ function hasValidCredentials(url) {
 }
 
 /**
- * Strip only the userinfo from a URL, keeping its path and query.
- * @param {string | null} value - an absolute URL.
- * @returns {string | null} the URL without credentials.
- */
-function stripUserInfo(value) {
-  if (typeof value !== 'string' || value === '') return value ?? null
-  try {
-    const url = new URL(value)
-    url.username = ''
-    url.password = ''
-    return url.href
-  } catch { return value }
-}
-
-/**
  * Upper bound on a PAC script. Compiling is synchronous and cannot be
  * interrupted, but a statement-dense 1 MiB script compiles in tens of
  * milliseconds, so this cap keeps the worst case short.
@@ -613,48 +604,38 @@ function stripUserInfo(value) {
 const MAX_PAC_BYTES = 1024 * 1024
 
 /**
- * Download a PAC script with redirects, bounded by a timeout.
+ * One wall-clock budget covers DNS, redirects and the complete response body.
  * @param {string} url - PAC URL.
+ * @param {AbortSignal} signal - deadline for the entire download.
  * @returns {Promise<string>} the script text.
  */
-function downloadText(url, redirects = 0) {
-  return new Promise((resolve, reject) => {
-    if (redirects > 3) {
-      reject(new Error('too many redirects'))
-      return
-    }
-    let parsed
-    try { parsed = new URL(url) } catch { reject(new Error('invalid PAC URL')); return }
+async function downloadText(url, signal = AbortSignal.timeout(8_000)) {
+  let parsed = new URL(url)
+  for (let redirects = 0; redirects <= 3; redirects += 1) {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('invalid PAC URL')
     const client = parsed.protocol === 'https:' ? httpsGet : httpGet
-    const request = client(parsed, { timeout: 8000 }, (response) => {
-      const status = response.statusCode ?? 0
-      if (status >= 300 && status < 400 && typeof response.headers.location === 'string') {
-        response.resume()
-        const next = new URL(response.headers.location, parsed).toString()
-        downloadText(next, redirects + 1).then(resolve, reject)
-        return
-      }
-      if (status !== 200) {
-        response.resume()
-        reject(new Error(`PAC HTTP ${status}`))
-        return
-      }
-      const chunks = []
-      let size = 0
-      response.on('data', (chunk) => {
-        size += chunk.length
-        if (size > MAX_PAC_BYTES) {
-          request.destroy(new Error('PAC script too large'))
-          return
-        }
-        chunks.push(chunk)
-      })
-      response.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-      response.on('error', reject)
+    const response = await new Promise((resolve, reject) => {
+      client(parsed, { signal }, resolve).once('error', reject)
     })
-    request.on('timeout', () => request.destroy(new Error('PAC request timed out')))
-    request.on('error', reject)
-  })
+    const status = response.statusCode ?? 0
+    if (status !== 200) {
+      response.destroy()
+      if (status < 300 || status >= 400 || typeof response.headers.location !== 'string') {
+        throw new Error('PAC HTTP ' + status)
+      }
+      parsed = new URL(response.headers.location, parsed)
+      continue
+    }
+    const chunks = []
+    let size = 0
+    for await (const chunk of response) {
+      size += chunk.length
+      if (size > MAX_PAC_BYTES) throw new Error('PAC script too large')
+      chunks.push(chunk)
+    }
+    return Buffer.concat(chunks).toString('utf8')
+  }
+  throw new Error('too many redirects')
 }
 
 /**
@@ -717,15 +698,10 @@ let pacFailureAt = 0
  * @returns {string | null} the proxy URL, or null when unusable.
  */
 function proxyTokenUrl(scheme, authority) {
-  try {
-    const url = new URL(`${scheme}://${authority}`)
-    if (url.hostname === '' || url.port === '') return null
-    if (!hasValidCredentials(url)) return null
-    const auth = url.username === ''
-      ? ''
-      : `${url.username}${url.password === '' ? '' : `:${url.password}`}@`
-    return `${scheme}://${auth}${url.host}`
-  } catch { return null }
+  // PAC tokens contain an authority only. Preserve explicit :80 and :443
+  // even though WHATWG URL normalizes the default port to an empty string.
+  if (/[\\/?#]/.test(authority) || explicitPort(authority) === null) return null
+  return normalizeCustomProxy(scheme + '://' + authority)
 }
 
 /**
@@ -756,7 +732,8 @@ function createPacEvaluator(script, pacUrl) {
     let result
     try {
       setArgs(url.href, url.hostname)
-      result = String(call.runInContext(context, { timeout: 100 }) ?? '')
+      result = call.runInContext(context, { timeout: 100 })
+      if (typeof result !== 'string') throw new Error('PAC result must be a string')
     } catch (error) {
       pacFailureAt = Date.now()
       log('PAC evaluation failed', error)
@@ -779,7 +756,9 @@ function createPacEvaluator(script, pacUrl) {
       }
       if (/^socks/i.test(token)) return { proxy: null, socks: true, failed: false }
     }
-    return { proxy: null, socks: false, failed: false }
+    // An empty or unrecognized response is not an explicit DIRECT decision.
+    pacFailureAt = Date.now()
+    return { proxy: null, socks: false, failed: true }
   }
 }
 
@@ -801,6 +780,16 @@ async function loadPacScript(url, force = false) {
   const key = createHash('sha1').update(script).digest('hex')
   pacCache = { url, script, evaluator, key, fetchedAt: now }
   return pacCache
+}
+
+/** The sample is for display/probing only, never a fallback for other origins. */
+function attachPac(detection, pac) {
+  const sample = pac.evaluator(new URL('https://api.deepseek.com/'))
+  detection.pacEvaluator = pac.evaluator
+  detection.pacKey = pac.key
+  detection.pacSample = sample.failed ? detection.https ?? detection.http ?? null : sample.proxy
+  if (sample.failed) detection.codes.push('pac-failed')
+  if (sample.socks) detection.codes.push('socks-unsupported')
 }
 
 /**
@@ -834,8 +823,8 @@ async function detectSystemProxy(force = false, forcePac = false) {
     let values
     try {
       values = await readWininetValues()
-    } catch (error) {
-      log('cannot read WinINET settings', error)
+    } catch {
+      log('cannot read WinINET settings')
       detection.codes.push('system-unreadable')
       detectionCache = detection
       return detection
@@ -874,8 +863,8 @@ async function detectSystemProxy(force = false, forcePac = false) {
         detection.codes.push('system-disabled')
         detection.dormant = mac.dormant ?? null
       }
-    } catch (error) {
-      log('cannot read scutil proxy', error)
+    } catch {
+      log('cannot read scutil proxy')
       detection.codes.push('system-unreadable')
     }
   } else {
@@ -885,16 +874,9 @@ async function detectSystemProxy(force = false, forcePac = false) {
   if (detection.pacUrl !== '') {
     detection.codes.push('pac-detected')
     try {
-      const pac = await loadPacScript(detection.pacUrl, forcePac)
-      detection.pacEvaluator = pac.evaluator
-      detection.pacKey = pac.key
-      const sample = pac.evaluator(new URL('https://api.deepseek.com/'))
-      if (sample.failed) detection.codes.push('pac-failed')
-      if (sample.socks) detection.codes.push('socks-unsupported')
-      if (detection.http === null) detection.http = sample.proxy
-      if (detection.https === null) detection.https = sample.proxy ?? detection.http
-    } catch (error) {
-      log('PAC script failed', error)
+      attachPac(detection, await loadPacScript(detection.pacUrl, forcePac))
+    } catch {
+      log('PAC script failed')
       detection.codes.push('pac-failed')
       detection.enabled = detection.http !== null || detection.https !== null
     }
@@ -903,8 +885,8 @@ async function detectSystemProxy(force = false, forcePac = false) {
   if (detection.enabled && detection.http === null && detection.https === null && detection.pacEvaluator === null) {
     detection.codes.push('system-none')
   }
-  if (detection.enabled && (detection.http !== null || detection.https !== null)) {
-    detection.reachable = await probeCached(detection.http ?? detection.https, force)
+  if (detection.enabled) {
+    detection.reachable = await probeCached(policySample(detection), force)
   }
   detectionCache = detection
   return detection
@@ -994,40 +976,32 @@ function proxyForUrl(url, policy) {
 
 // ---------------------------------------------------------------- dispatcher
 
-/** Resolved undici module namespace, shared by every swap in this process. */
-let undiciPromise = null
-
 /**
- * Load the undici copy shipped with the running Harness.
- *
- * Node's built-in `fetch` resolves the global dispatcher from a symbol that a
- * userland undici also writes, so the exact copy the Host already uses is the
- * safest dispatcher implementation to share.
- * @returns {Promise<object>} the undici namespace.
+ * Reach the launcher's actual dsh-http-proxy singleton. In pnpm installations
+ * undici is private to that package, not a direct dependency of dsh or the
+ * desktop entry. Never interpret profile names or script arguments as roots.
  */
-function loadUndici() {
-  if (undiciPromise === null) {
-    undiciPromise = (async () => {
-      const candidates = []
-      if (typeof process.argv[1] === 'string' && process.argv[1] !== '') candidates.push(process.argv[1])
-      if (typeof process.argv[2] === 'string' && process.argv[2] !== '') {
-        candidates.push(join(process.argv[2], 'package.json'))
-      }
-      for (const base of candidates) {
-        try {
-          const resolved = createRequire(base).resolve('undici')
-          return await import(pathToFileURL(resolved).href)
-        } catch { /* try the next anchor */ }
-      }
-      throw codedError('undici-unavailable', 'Could not resolve the bundled undici module')
-    })()
-    undiciPromise.catch(() => { undiciPromise = null })
+async function loadRuntime() {
+  try {
+    const entry = createRequire(realpathSync(profile?.installAnchor ?? process.argv[1]))
+    let launcher = entry
+    try { launcher = createRequire(entry.resolve('@deepseek-ai/dsh/profile-boot')) } catch { /* standalone host */ }
+    let proxyPath
+    try { proxyPath = launcher.resolve('@deepseek-ai/dsh-http-proxy') } catch { /* standalone undici */ }
+    const require = proxyPath ? createRequire(proxyPath) : launcher
+    const undici = await import(pathToFileURL(require.resolve('undici')).href)
+    const native = proxyPath ? await import(pathToFileURL(proxyPath).href) : null
+    return { undici, native }
+  } catch {
+    throw codedError('undici-unavailable', 'Could not resolve the Harness transport')
   }
-  return undiciPromise
 }
 
-/** The dispatcher originally installed before this plugin first swapped one. */
-let baseline = null
+/** Expose the exact same module to the standalone Host verification script. */
+async function loadUndici() {
+  return (await loadRuntime()).undici
+}
+
 /** The dispatcher this plugin currently owns. */
 let current = null
 /** Proxy environment values as they were before this plugin first published its own. */
@@ -1119,81 +1093,118 @@ function publishProxyEnv(policy) {
     HTTP_PROXY: http ?? undefined,
     https_proxy: https ?? undefined,
     HTTPS_PROXY: https ?? undefined,
+    all_proxy: undefined,
+    ALL_PROXY: undefined,
     no_proxy: policy.noProxy === '' ? undefined : policy.noProxy,
     NO_PROXY: policy.noProxy === '' ? undefined : policy.noProxy,
     NODE_USE_ENV_PROXY: http === null && https === null ? undefined : '1',
   })
 }
 
-/** The fingerprint of the policy this plugin currently has installed. */
-let installedKey = null
+/**
+ * DSH can describe simple static policies, not PAC, CIDR, glob patterns,
+ * <local>, or noncanonical IPv6 bypasses. Use our matcher for the latter.
+ */
+function nativeStatic(policy) {
+  return policy.kind === 'proxy' && !policy.pac &&
+    policy.noProxy.split(',').every(entry => LOOPBACK_NO_PROXY.includes(entry)
+      || entry === '*' || /^[a-z0-9_.-]+(?::[0-9]+)?$/i.test(entry))
+}
 
 /**
- * Install one policy as the process-wide dispatcher and publish its environment.
- * @param {object} policy - the policy to install.
- * @returns {Promise<void>} resolves once the swap is live.
+ * Both supported versions restore their stack synchronously, then await the
+ * obsolete agent's close. Do not stall a live switch on a long-running stream.
  */
-async function installPolicy(policy) {
-  const key = policyFingerprint(policy)
-  if (installedKey === key) return
-  if (policy.kind === 'inherit') {
-    // Hand the process back to whatever ran before this plugin: its dispatcher
-    // when this plugin already swapped one, and the launch environment always.
-    const previous = current
-    current = null
-    installedKey = key
-    if (baseline !== null) {
-      try { baseline.undici.setGlobalDispatcher(baseline.dispatcher) } catch (error) { log('cannot restore the launch dispatcher', error) }
-    }
-    if (envBaseline !== null) writeProxyEnv(envBaseline)
-    if (previous !== null) {
-      void previous.dispatcher.close().catch(() => {})
-    }
-    return
+function releaseNative(dispose) {
+  if (!dispose) return
+  try { void Promise.resolve(dispose()).catch(() => log('cannot drain the DSH dispatcher')) }
+  catch { log('cannot release the DSH policy') }
+}
+
+/**
+ * Mount exactly one layer over the launcher and remember how to pop it.
+ * DSH's subprocess service overlays proxyEnvironmentForChild() *after* it
+ * copies process.env. If the launcher's exported HTTP(S)_PROXY wins there,
+ * mask that stale layer with an empty DSH policy and route via our own Agent.
+ * PAC intentionally leaves the original child policy in place.
+ */
+async function mountPolicy(policy, { native, undici }) {
+  const previous = undici.getGlobalDispatcher()
+  let disposeNative
+  let staticInstalled = false
+  let local
+  function dispose() {
+    releaseNative(disposeNative)
+    if (local) void local.close().catch(() => {})
+    undici.setGlobalDispatcher(previous)
+    writeProxyEnv(envBaseline)
   }
-  const undici = await loadUndici()
-  const dispatcher = createDispatcher(policy, undici)
-  const previous = current
-  if (baseline === null) baseline = { undici, dispatcher: undici.getGlobalDispatcher() }
-  undici.setGlobalDispatcher(dispatcher)
-  current = { undici, dispatcher }
-  installedKey = key
-  publishProxyEnv(policy)
-  if (previous !== null) {
-    // Do not await: an in-flight model stream may still be draining its old pool.
-    void previous.dispatcher.close().catch(() => {})
+  try {
+    if (native && !policy.pac) {
+      if (nativeStatic(policy)) {
+        const targets = {
+          http_proxy: policy.http ?? policy.https,
+          https_proxy: policy.https ?? policy.http,
+          no_proxy: policy.noProxy,
+        }
+        disposeNative = await native.installProxyFromEnvironment({
+          get: name => targets[name] ? { value: targets[name] } : undefined,
+        }, () => log('DSH rejected a proxy setting'))
+        const overlay = native.proxyEnvironmentForChild()
+        staticInstalled = ['http_proxy', 'https_proxy'].every(name =>
+          [name, name.toUpperCase()].every(key => overlay[key] === targets[name]))
+        if (!staticInstalled) {
+          releaseNative(disposeNative)
+          disposeNative = undefined
+        }
+      }
+      if (!disposeNative) {
+        disposeNative = await native.installProxyFromEnvironment({ get: () => undefined }, () => {})
+      }
+    }
+    if ((policy.kind === 'proxy' && !staticInstalled) || undici.getGlobalDispatcher() === previous) {
+      local = createDispatcher(policy, undici)
+      undici.setGlobalDispatcher(local)
+    }
+    publishProxyEnv(policy)
+    return { key: policyFingerprint(policy), policy, dispose }
+  } catch (error) {
+    dispose()
+    throw error
+  }
+}
+
+/** Replace one layer, never nesting replacements or closing the launcher's agent. */
+async function installPolicy(policy) {
+  if (current?.key === policyFingerprint(policy)) return
+  const runtime = policy.kind === 'inherit' ? null : await loadRuntime()
+  if (envBaseline === null) envBaseline = snapshotProxyEnv()
+  const previous = current?.policy
+  current?.dispose()
+  current = null
+  if (runtime === null) return
+  try { current = await mountPolicy(policy, runtime) }
+  catch (error) {
+    if (previous) current = await mountPolicy(previous, runtime)
+    throw error
   }
 }
 
 /** Restore the launch-time dispatcher and environment. */
 async function restorePolicy() {
-  const owned = current
+  current?.dispose()
   current = null
-  installedKey = null
-  if (baseline !== null) {
-    try { baseline.undici.setGlobalDispatcher(baseline.dispatcher) } catch (error) { log('cannot restore dispatcher', error) }
-    baseline = null
-  }
-  if (envBaseline !== null) {
-    writeProxyEnv(envBaseline)
-    envBaseline = null
-  }
-  // A reload must not reuse a PAC script, a probe answer, or a detection that
-  // belongs to the previous lifetime of the plugin.
+  envBaseline = null
   detectionCache = null
   probeCache = null
   pacCache = null
   pacFailureAt = 0
-  if (owned !== null) {
-    // Drain in-flight requests without delaying an unload past their lifetime.
-    void owned.dispatcher.close().catch(() => {})
-  }
 }
 
 // --------------------------------------------------------------------- state
 
 /** The preference currently in force. */
-let settings = readSettings()
+let settings = { mode: 'system', custom: '' }
 
 /** What the last apply produced, exposed to the Client row. */
 let status = {
@@ -1240,14 +1251,14 @@ function buildPolicy(preference, detection, fallbackToLaunch = false) {
     if (detection.enabled) {
       const noProxy = withLoopback(detection.bypass)
       if (typeof detection.pacEvaluator === 'function') {
-        // A PAC route decides per URL, even when the sample also produced a
-        // static address for the status line.
+        // Only the manually configured servers may be used if PAC fails.
         return {
           kind: 'proxy',
           http: detection.http ?? null,
           https: detection.https ?? null,
           noProxy,
           pac: detection.pacEvaluator,
+          pacSample: detection.pacSample ?? null,
           pacKey: detection.pacKey,
           pacUrl: detection.pacUrl,
           source: 'system',
@@ -1274,30 +1285,22 @@ function buildPolicy(preference, detection, fallbackToLaunch = false) {
 function policyFingerprint(policy) {
   if (policy.kind === 'inherit') return 'inherit'
   if (policy.kind !== 'proxy') return 'direct'
-  // A PAC route decides per URL; its sampled http/https addresses are display
-  // values and must not make an otherwise identical policy look different.
+  // Static fallbacks affect routing; pacSample is display-only.
   if (typeof policy.pac === 'function') {
-    return `proxy|pac:${policy.pacUrl ?? ''}:${policy.pacKey ?? ''}|${policy.noProxy ?? ''}`
+    return JSON.stringify(['pac', policy.pacUrl, policy.pacKey, policy.noProxy, policy.http, policy.https])
   }
   return `proxy|static|${policy.http ?? ''}|${policy.https ?? ''}|${policy.noProxy ?? ''}`
 }
 
 /**
- * Resolve one policy's display address for PAC-backed routes.
- * @param {object} policy - the policy.
+ * Resolve the address for display and probing. A null PAC sample means
+ * DIRECT; the manual backup is relevant only if the evaluation failed.
+ * @param {object} policy - a detection or the resulting policy.
  * @returns {string | null} a representative proxy address.
  */
 function policySample(policy) {
-  if (policy.kind !== 'proxy') return null
-  if (policy.http !== null && policy.http !== undefined) return policy.http
-  if (policy.https !== null && policy.https !== undefined) return policy.https
-  if (typeof policy.pac === 'function') {
-    try {
-      const result = policy.pac(new URL('https://api.deepseek.com/'))
-      return result.proxy
-    } catch { return null }
-  }
-  return null
+  if (policy.pacSample !== undefined) return policy.pacSample
+  return policy.http ?? policy.https ?? null
 }
 
 /**
@@ -1328,7 +1331,7 @@ async function applySettings(next, options = {}) {
       // policy with no usable address at all is a reachability failure.
       if (typeof policy.pac !== 'function') codes.push('proxy-unreachable')
     } else {
-      const detected = detection !== null && detection !== undefined && (sample === detection.http || sample === detection.https)
+      const detected = next.mode === 'system' && sample === policySample(detection)
       reachable = detected && detection.reachable !== null ? detection.reachable : await probeCached(sample)
       if (reachable === false) codes.push('proxy-unreachable')
     }
@@ -1351,8 +1354,8 @@ async function applySettings(next, options = {}) {
   if (options.persist === true) {
     try {
       writeSettings(next)
-    } catch (error) {
-      log('cannot persist settings', error)
+    } catch {
+      log('cannot persist settings')
       status.codes = [...new Set([...status.codes, 'persist-failed'])]
     }
   }
@@ -1367,26 +1370,15 @@ async function bootstrap() {
   try {
     await applySettings(saved, { persist: false, forceDetect: true, forcePac: true })
   } catch (error) {
-    log('cannot apply the saved proxy preference', error)
-    try {
-      await applySettings({ mode: 'direct', custom: saved.custom }, { persist: false })
-      status.codes = [...new Set([...(error?.code === 'invalid-custom' ? ['invalid-custom'] : []), ...status.codes])]
-    } catch (fallbackError) {
-      log('cannot install the direct fallback', fallbackError)
+    const code = ['invalid-custom', 'undici-unavailable'].includes(error?.code) ? error.code : 'apply-failed'
+    log(`cannot apply the saved proxy preference (${code})`)
+    // A launcher policy is a safer fallback than silently forcing direct.
+    settings = saved
+    status = {
+      active: false, source: 'launch', http: null, https: null, sample: null,
+      noProxy: '', pac: false, reachable: null, updatedAt: Date.now(), codes: [code],
     }
   }
-}
-
-/** The activation-time apply, so the first Client `get` never sees a placeholder. */
-let bootstrapPromise = null
-
-/** Wait for the initial apply, bounded so a slow PAC cannot hang the row. */
-async function whenReady() {
-  if (bootstrapPromise === null) return
-  await Promise.race([
-    bootstrapPromise.catch(() => {}),
-    new Promise((resolve) => setTimeout(resolve, 8_000)),
-  ])
 }
 
 // --------------------------------------------------------------------- route
@@ -1402,16 +1394,34 @@ function publicDetection(detection) {
     supported: detection.supported,
     platform: detection.platform,
     enabled: detection.enabled,
-    server: sanitizeProxy(detection.server),
     http: sanitizeProxy(detection.http),
     https: sanitizeProxy(detection.https),
     bypass: detection.bypass,
-    pacUrl: stripUserInfo(detection.pacUrl),
+    pacUrl: sanitizeProxy(detection.pacUrl),
     dormant: sanitizeProxy(detection.dormant),
     reachable: detection.reachable,
     checkedAt: detection.checkedAt,
     codes: detection.codes,
   }
+}
+
+/** Project the saved endpoint without ever returning its credentials. */
+function publicSettings(preference) {
+  const normalized = normalizeCustomProxy(preference.custom)
+  if (normalized === null) return { mode: preference.mode, custom: '', hasCredentials: false }
+  const url = new URL(normalized)
+  return {
+    mode: preference.mode,
+    custom: `${url.protocol}//${url.hostname}:${explicitPort(normalized)}`,
+    hasCredentials: url.username !== '' || url.password !== '',
+  }
+}
+
+/** Resolve a custom save, reusing credentials only for the same saved address. */
+function requestedCustom(payload, preference) {
+  if (typeof payload.custom === 'string') return normalizeCustomProxy(payload.custom)
+  if (typeof payload.retainCustom !== 'string' || payload.retainCustom !== publicSettings(preference).custom) return null
+  return normalizeCustomProxy(preference.custom)
 }
 
 /**
@@ -1425,7 +1435,7 @@ function snapshot(detection) {
   // it must not linger on the row after the user switches to direct/custom.
   if (status.pac && pacFailureAt !== 0 && Date.now() - pacFailureAt < 60_000) codes.add('pac-failed')
   const effective = codes.size === status.codes.length ? status : { ...status, codes: [...codes] }
-  return { ok: true, settings, status: effective, detection: publicDetection(detection) }
+  return { ok: true, settings: publicSettings(settings), status: effective, detection: publicDetection(detection) }
 }
 
 /**
@@ -1472,10 +1482,14 @@ async function withDeadline(operation) {
  * @returns {Promise<Response>} the response.
  */
 async function runAction(action, payload) {
-  await whenReady()
   if (action === 'get') {
-    const detection = await detectSystemProxy(false)
-    return json(snapshot(detection))
+    // Refresh a stale system policy when settings open, not just the display.
+    // Direct and custom modes must not wait for an unrelated system PAC read.
+    if (settings.mode === 'system' &&
+      (detectionCache === null || Date.now() - detectionCache.checkedAt >= 5_000)) {
+      await applySettings(settings)
+    }
+    return json(snapshot(detectionCache))
   }
   if (action === 'detect') {
     const detection = await detectSystemProxy(true, true)
@@ -1486,15 +1500,13 @@ async function runAction(action, payload) {
     if (typeof mode !== 'string' || !MODES.has(mode)) {
       return json({ ok: false, error: { code: 'invalid-mode', message: `Unknown mode ${String(mode)}` } }, 400)
     }
-    const custom = mode === 'custom'
-      ? String(typeof payload.custom === 'string' ? payload.custom : settings.custom).trim()
-      : String(settings.custom ?? '')
-    if (mode === 'custom' && normalizeCustomProxy(custom) === null) {
-      return json({ ok: false, error: { code: 'invalid-custom', message: 'The custom proxy must be an http:// or https:// URL with a port' } }, 400)
+    const custom = mode === 'custom' ? requestedCustom(payload, settings) : settings.custom
+    if (custom === null) {
+      return json({ ok: false, error: { code: 'invalid-custom', message: 'Enter a valid HTTP(S) proxy URL with a port, or reload if the saved address changed.' } }, 400)
     }
     const forceDetect = mode === 'system'
     const forcePac = forceDetect && payload.refresh === true
-    await enqueue(() => applySettings({ mode, custom }, { persist: true, forceDetect, forcePac }))
+    await applySettings({ mode, custom }, { persist: true, forceDetect, forcePac })
     return json(snapshot(detectionCache))
   }
   return json({ ok: false, error: { code: 'bad-request', message: `Unknown action ${String(action)}` } }, 400)
@@ -1510,7 +1522,7 @@ async function runAction(action, payload) {
  * @param {Request} request - the posted request.
  * @returns {Promise<Response>} the result.
  */
-async function handleRequest(request) {
+async function handleRequest(request, lifetime) {
   let payload
   try {
     payload = await request.json()
@@ -1520,9 +1532,16 @@ async function handleRequest(request) {
   const action = payload !== null && typeof payload === 'object' ? payload.action : undefined
 
   try {
-    const result = await withDeadline(runAction(action, payload !== null && typeof payload === 'object' ? payload : {}))
+    // Bootstrap, reads, writes and teardown all use one queue. Recheck the
+    // captured activation here: body parsing may have crossed an entire reload.
+    const result = await withDeadline(enqueue(() => {
+      if (lifetime.aborted) {
+        return json({ ok: false, error: { code: 'inactive', message: 'The plugin was unloaded.' } }, 503)
+      }
+      return runAction(action, payload !== null && typeof payload === 'object' ? payload : {})
+    }))
     if (result === ACTION_TIMEOUT) {
-      log(`action ${String(action)} exceeded ${ACTION_DEADLINE_MS}ms`)
+      log(`host action exceeded ${ACTION_DEADLINE_MS}ms`)
       return json({
         ok: false,
         error: { code: 'timeout', message: 'The Host took too long to answer; the operation may still finish.' },
@@ -1530,9 +1549,9 @@ async function handleRequest(request) {
     }
     return result
   } catch (error) {
-    const code = typeof error?.code === 'string' ? error.code : 'apply-failed'
-    log(`action ${String(action)} failed`, error)
-    return json({ ok: false, error: { code, message: error instanceof Error ? error.message : String(error) } }, code === 'invalid-custom' ? 400 : 500)
+    const code = ['invalid-custom', 'undici-unavailable'].includes(error?.code) ? error.code : 'apply-failed'
+    log(`host action failed (${code})`)
+    return json({ ok: false, error: { code, message: 'The Host could not apply the proxy preference.' } }, code === 'invalid-custom' ? 400 : 500)
   }
 }
 
@@ -1544,19 +1563,30 @@ async function handleRequest(request) {
  */
 export function apply(ctx) {
   ctx.effect(() => {
+    const context = ctx.get?.('profileContext')
+    const lifetime = new AbortController()
     const disposeRoute = ctx.connection.fetch.register({
       path: ROUTE_PATH,
       methods: ['POST'],
       requestBody: 'buffered',
-      fetch: (request) => handleRequest(request),
+      fetch: request => handleRequest(request, lifetime.signal),
     })
-    bootstrapPromise = enqueue(() => bootstrap())
-    void bootstrapPromise.catch((error) => log('bootstrap failed', error))
+    void enqueue(async () => {
+      if (lifetime.signal.aborted) return
+      profile = context ?? null
+      await bootstrap()
+    }).catch(() => log('bootstrap failed'))
     return async () => {
-      // Unregister first: a Client request arriving while the teardown awaits
-      // must not apply a policy after the dispatcher was restored.
-      await disposeRoute()
-      await enqueue(() => restorePolicy())
+      lifetime.abort()
+      // Reserve our queue position before yielding to Cordis. A replacement
+      // activation must start *after* this one has restored the launcher.
+      const restored = enqueue(async () => {
+        try { await restorePolicy() } finally {
+          profile = null
+          settings = { mode: 'system', custom: '' }
+        }
+      })
+      try { await disposeRoute() } finally { await restored }
     }
   }, 'network-proxy: route and dispatcher')
 }
@@ -1567,16 +1597,21 @@ export function apply(ctx) {
  * @internal
  */
 export const __test = {
+  attachPac,
   bypassesProxy,
   buildPolicy,
   createPacEvaluator,
+  downloadText,
   explicitPort,
   installPolicy,
+  loadUndici,
   normalizeCustomProxy,
   parseMacProxy,
   parseProxyServer,
   parseRegQuery,
   policyFingerprint,
+  publicSettings,
+  requestedCustom,
   proxyForUrl,
   sanitizeProxy,
   toProxyUrl,

@@ -1,5 +1,43 @@
 window.__ModuleLoader__.load({
   id: '@local/dsh-network-proxy',
+  // DSH's renderer owns installation, replacement, scoping and disposal.
+  meta() {
+    const CSS = [
+      '.dnp-group{box-sizing:border-box;display:flex;flex-direction:column;gap:8px;padding:16px 0;border-bottom:.5px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}',
+      '.dnp-head{display:flex;flex-direction:column;gap:4px;min-width:0}',
+      '.dnp-title{color:var(--dsw-alias-label-primary);font-size:14px;font-weight:400;line-height:22px}',
+      '.dnp-desc{color:var(--dsw-alias-label-tertiary);font-size:12px;font-weight:400;line-height:18px}',
+      '.dnp-modes{display:flex;align-items:stretch;gap:8px;min-width:0}',
+      '.dnp-mode{box-sizing:border-box;flex:1 1 0;min-width:0;padding:10px 14px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-xl);background:0 0;color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:22px;white-space:nowrap;text-align:center;cursor:pointer}',
+      '.dnp-mode:hover:not(:disabled):not([aria-pressed=true]){background:var(--dsw-alias-interactive-bg-hover)}',
+      '.dnp-mode[aria-pressed=true]{background:var(--dsw-alias-bg-module-platform);border-color:var(--dsw-static-neutral-bluish-400)}',
+      '.dnp-mode:disabled{opacity:.55;cursor:default}',
+      '.dnp-detail{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}',
+      '.dnp-line{flex:1 1 auto;min-width:0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere}',
+      '.dnp-mini{box-sizing:border-box;flex:none;height:28px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:0 0;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;cursor:pointer}',
+      '.dnp-mini:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
+      '.dnp-mini:disabled{opacity:.55;cursor:default}',
+      '.dnp-input{box-sizing:border-box;flex:1 1 180px;min-width:0;height:32px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px}',
+      '.dnp-input::placeholder{color:var(--dsw-alias-label-tertiary)}',
+      '.dnp-input:focus{border-color:var(--dsw-alias-brand-primary)}',
+      '.dnp-input:disabled{opacity:.55}',
+      '.dnp-primary{box-sizing:border-box;flex:none;height:32px;padding:0 16px;border:.5px solid color-mix(in srgb,var(--dsw-alias-brand-primary) 40%,transparent);border-radius:var(--dsw-radius-sm);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);color:var(--dsw-alias-brand-primary);font:inherit;font-size:13px;line-height:20px;cursor:pointer}',
+      '.dnp-primary:hover:not(:disabled){background:color-mix(in srgb,var(--dsw-alias-brand-primary) 20%,transparent)}',
+      '.dnp-primary:disabled{opacity:.55;cursor:default}',
+      '.dnp-inlineError{flex:1 1 100%;color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:18px}',
+      '.dnp-unsaved{flex:none;color:var(--dsw-alias-state-warn-primary);font-size:11px;line-height:16px}',
+      '.dnp-retry{margin-left:8px;height:22px;padding:0 8px}',
+      '.dnp-statusGroup{display:flex;flex-direction:column;gap:2px;min-width:0}',
+      '.dnp-status{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}',
+      '.dnp-status[data-tone=muted]{color:var(--dsw-alias-label-tertiary)}',
+      '.dnp-status[data-tone=warn]{color:var(--dsw-alias-state-warn-primary)}',
+      '.dnp-status[data-tone=error]{color:var(--dsw-alias-state-error-primary)}',
+      '.dnp-codes{color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px;overflow-wrap:anywhere}',
+      '.dnp-codes[data-tone=warn]{color:var(--dsw-alias-state-warn-primary)}',
+      '.dnp-codes[data-tone=error]{color:var(--dsw-alias-state-error-primary)}',
+    ].join('');
+    return { stylesheets: { 'network-proxy.css': { text: () => CSS } } };
+  },
   factory(require) {
     const React = require('react');
     const h = React.createElement;
@@ -23,6 +61,7 @@ window.__ModuleLoader__.load({
       'system.detecting': '检测中…',
       'custom.label': '自定义代理地址',
       'custom.placeholder': 'http://127.0.0.1:7890',
+      'custom.credentialsSaved': '凭据已保存；如需更换地址或凭据，请输入完整的代理 URL。',
       'custom.save': '保存',
       'custom.saving': '保存中…',
       'custom.unsaved': '尚未保存',
@@ -68,6 +107,7 @@ window.__ModuleLoader__.load({
       'system.detecting': 'Detecting…',
       'custom.label': 'Custom proxy address',
       'custom.placeholder': 'http://127.0.0.1:7890',
+      'custom.credentialsSaved': 'Credentials are saved. Enter the full proxy URL to replace the address or its credentials.',
       'custom.save': 'Save',
       'custom.saving': 'Saving…',
       'custom.unsaved': 'Not saved',
@@ -187,7 +227,7 @@ window.__ModuleLoader__.load({
       const mode = record !== null && (record.mode === 'direct' || record.mode === 'system' || record.mode === 'custom')
         ? record.mode
         : 'system';
-      return { mode, custom: asText(record === null ? null : record.custom) ?? '' };
+      return { mode, custom: asText(record === null ? null : record.custom) ?? '', hasCredentials: record?.hasCredentials === true };
     }
 
     /** Read the diagnostic codes carried by a status or detection payload. */
@@ -203,15 +243,16 @@ window.__ModuleLoader__.load({
       const http = asText(record === null ? null : record.http);
       const https = asText(record === null ? null : record.https);
       const active = record !== null && record.active === true;
+      const pac = record !== null && record.pac === true;
       const reachable = record !== null && record.reachable === true
         ? true
         : (record !== null && record.reachable === false ? false : null);
       return {
         active,
         source: asText(record === null ? null : record.source),
-        url: active ? (sample ?? http ?? https) : null,
+        url: active ? (pac ? sample : sample ?? http ?? https) : null,
         reachable,
-        pac: record !== null && record.pac === true,
+        pac,
         codes: codesOf(record),
       };
     }
@@ -240,6 +281,7 @@ window.__ModuleLoader__.load({
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
       const timer = controller === null ? null : window.setTimeout(() => controller.abort(), 15000);
       let response;
+      let text;
       try {
         response = await fetch(url.toString(), {
           method: 'POST',
@@ -248,6 +290,7 @@ window.__ModuleLoader__.load({
           body: JSON.stringify(payload),
           ...(controller === null ? {} : { signal: controller.signal }),
         });
+        text = await response.text();
       } catch (cause) {
         const aborted = controller !== null && controller.signal.aborted;
         throw carry(
@@ -258,7 +301,6 @@ window.__ModuleLoader__.load({
       } finally {
         if (timer !== null) window.clearTimeout(timer);
       }
-      const text = await response.text();
       let data = null;
       try { data = JSON.parse(text); } catch (error) { data = null; }
       if (!response.ok) {
@@ -348,9 +390,8 @@ window.__ModuleLoader__.load({
         const url = new URL(text);
         if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
         if (url.hostname === '') return false;
-        // `url.port` is empty for the scheme's default port, so recover the
-        // digits from the text; a port must still be written explicitly.
-        if (url.port === '' && explicitPort(text) === null) return false;
+        // Require a written port in the range 1–65535, including default ports.
+        if (explicitPort(text) === null) return false;
         // Match the Host: malformed percent escapes would make every proxied
         // request throw URIError inside undici's ProxyAgent.
         decodeURIComponent(url.username);
@@ -416,7 +457,7 @@ window.__ModuleLoader__.load({
 
       /** Swap the active mode; the Host applies it before the selection moves. */
       const selectMode = (next) => {
-        if (pending !== null || view.phase === 'loading') return;
+        if (pending !== null || view.phase !== 'ready') return;
         if (next === mode) return;
         setCustomFailure(null);
         if (next === 'custom') {
@@ -466,10 +507,10 @@ window.__ModuleLoader__.load({
         }
         setCustomFailure(null);
         setPending('save');
-        hostCall({ action: 'set', mode: 'custom', custom: value }).then((response) => {
+        const custom = view.settings?.custom === value ? { retainCustom: value } : { custom: value };
+        hostCall({ action: 'set', mode: 'custom', ...custom }).then((response) => {
           setPending(null);
-          const settings = adopt(response, 'custom');
-          setCustomText(settings.custom === '' ? value : settings.custom);
+          adopt(response, 'custom');
         }, (error) => {
           setPending(null);
           setCustomFailure(toFailure(error));
@@ -477,7 +518,7 @@ window.__ModuleLoader__.load({
       };
 
       const busy = pending !== null;
-      const loaded = view.phase !== 'loading';
+      const loaded = view.phase === 'ready';
 
       const modes = MODES.map((entry) => h('button', {
         key: entry.id,
@@ -531,6 +572,8 @@ window.__ModuleLoader__.load({
             onClick: saveCustom,
           }, translate(pending === 'save' ? 'custom.saving' : 'custom.save')),
           dirty ? h('span', { className: 'dnp-unsaved' }, translate('custom.unsaved')) : null,
+          !dirty && view.settings?.hasCredentials === true
+            ? h('div', { className: 'dnp-line' }, translate('custom.credentialsSaved')) : null,
           customFailure === null ? null : h('div', {
             className: 'dnp-inlineError',
             role: 'alert',
@@ -610,43 +653,6 @@ window.__ModuleLoader__.load({
         statusLines.length === 0 ? null : h('div', { className: 'dnp-statusGroup' }, statusLines));
     }
 
-    // ---------------------------------------------------------------- styles
-
-    const CSS = [
-      '.dnp-group{box-sizing:border-box;display:flex;flex-direction:column;gap:8px;padding:16px 0;border-bottom:.5px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}',
-      '.dnp-head{display:flex;flex-direction:column;gap:4px;min-width:0}',
-      '.dnp-title{color:var(--dsw-alias-label-primary);font-size:14px;font-weight:400;line-height:22px}',
-      '.dnp-desc{color:var(--dsw-alias-label-tertiary);font-size:12px;font-weight:400;line-height:18px}',
-      '.dnp-modes{display:flex;align-items:stretch;gap:8px;min-width:0}',
-      '.dnp-mode{box-sizing:border-box;flex:1 1 0;min-width:0;padding:10px 14px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-xl);background:0 0;color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:22px;white-space:nowrap;text-align:center;cursor:pointer}',
-      '.dnp-mode:hover:not(:disabled):not([aria-pressed=true]){background:var(--dsw-alias-interactive-bg-hover)}',
-      '.dnp-mode[aria-pressed=true]{background:var(--dsw-alias-bg-module-platform);border-color:var(--dsw-static-neutral-bluish-400)}',
-      '.dnp-mode:disabled{opacity:.55;cursor:default}',
-      '.dnp-detail{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}',
-      '.dnp-line{flex:1 1 auto;min-width:0;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere}',
-      '.dnp-mini{box-sizing:border-box;flex:none;height:28px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:0 0;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;cursor:pointer}',
-      '.dnp-mini:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
-      '.dnp-mini:disabled{opacity:.55;cursor:default}',
-      '.dnp-input{box-sizing:border-box;flex:1 1 180px;min-width:0;height:32px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px}',
-      '.dnp-input::placeholder{color:var(--dsw-alias-label-tertiary)}',
-      '.dnp-input:focus{border-color:var(--dsw-alias-brand-primary)}',
-      '.dnp-input:disabled{opacity:.55}',
-      '.dnp-primary{box-sizing:border-box;flex:none;height:32px;padding:0 16px;border:.5px solid color-mix(in srgb,var(--dsw-alias-brand-primary) 40%,transparent);border-radius:var(--dsw-radius-sm);background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent);color:var(--dsw-alias-brand-primary);font:inherit;font-size:13px;line-height:20px;cursor:pointer}',
-      '.dnp-primary:hover:not(:disabled){background:color-mix(in srgb,var(--dsw-alias-brand-primary) 20%,transparent)}',
-      '.dnp-primary:disabled{opacity:.55;cursor:default}',
-      '.dnp-inlineError{flex:1 1 100%;color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:18px}',
-      '.dnp-unsaved{flex:none;color:var(--dsw-alias-state-warn-primary);font-size:11px;line-height:16px}',
-      '.dnp-retry{margin-left:8px;height:22px;padding:0 8px}',
-      '.dnp-statusGroup{display:flex;flex-direction:column;gap:2px;min-width:0}',
-      '.dnp-status{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}',
-      '.dnp-status[data-tone=muted]{color:var(--dsw-alias-label-tertiary)}',
-      '.dnp-status[data-tone=warn]{color:var(--dsw-alias-state-warn-primary)}',
-      '.dnp-status[data-tone=error]{color:var(--dsw-alias-state-error-primary)}',
-      '.dnp-codes{color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px;overflow-wrap:anywhere}',
-      '.dnp-codes[data-tone=warn]{color:var(--dsw-alias-state-warn-primary)}',
-      '.dnp-codes[data-tone=error]{color:var(--dsw-alias-state-error-primary)}',
-    ].join('');
-
     // ---------------------------------------------------------------- plugin
 
     function apply(ctx) {
@@ -655,20 +661,12 @@ window.__ModuleLoader__.load({
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'network-proxy: dictionaries');
       try { seatTranslate = ctx.locale.bind(NS); } catch (error) { seatTranslate = null; }
 
-      ctx.effect(() => {
-        const tag = document.createElement('style');
-        tag.dataset.plugin = '@local/dsh-network-proxy';
-        tag.textContent = CSS;
-        document.head.appendChild(tag);
-        return () => { tag.remove(); };
-      }, 'network-proxy: styles');
-
-      ctx.effect(() => ctx.slots.inject('settings.general.item', () => ctx.slots.register({
+      ctx.slots.inject('settings.general.item', () => ctx.slots.register({
         name: 'settings.general.item',
         id: 'network-proxy',
         order: 13,
         locale: NS,
-      }, NetworkProxyRow)), 'network-proxy: settings row');
+      }, NetworkProxyRow));
     }
 
     return {
